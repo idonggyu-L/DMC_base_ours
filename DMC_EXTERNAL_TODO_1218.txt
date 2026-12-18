@@ -1,0 +1,109 @@
+외부 서버 DMC 작업 목록   (2026-12-18 작성; 설정과 방법 설명은 DMC_SETUP_1218.txt)
+====================================================================================
+서버: RTX Pro 6000 3장 중 2.5장(아래에서 GPU 0, 1은 전부, GPU 2는 절반이라고 가정; 번호는 서버에 맞게 바꿀 것), 디스크 100 GB 이하.
+모든 명령은 repo 최상위(dmc_ours/)에서, 환경 dmc를 켠 상태에서 실행한다. 각 단계의 "통과" 조건을 만족해야 다음 단계로 간다.
+실패하면 그 단계만 같은 명령으로 다시 실행한다(끝난 단계·파일은 건너뜀). 결과와 이상한 점은 그때그때 개발 서버 쪽에 알린다.
+
+0. 준비 (30분)
+   git clone <repo> && cd dmc_ours        (이후 업데이트는 git pull)
+   conda create -n dmc python=3.10 -y && conda activate dmc
+   pip install --no-cache-dir torch==2.7.1 torchvision==0.22.1 --index-url https://download.pytorch.org/whl/cu128
+   pip install --no-cache-dir -r requirements.txt
+   nvidia-smi; df -h .; free -g                                            # GPU 종류·여유 디스크(100 GB 이하)·RAM 기록
+   python -c "import torch; print(torch.__version__, torch.cuda.get_device_capability(0)); x = torch.ones(1000, device='cuda'); print(int(x.sum()))"
+                                                                           # 통과: 1000 출력, 오류 없음(sm_120 미지원 경고가 나오면 torch 설치가 틀림)
+   md5sum data/*/demos.hdf5                                                # 개발 서버 manifest(data/MD5SUMS)와 같아야 함
+   CUDA↔EGL 장치 대응 확인: GPU마다
+     for g in 0 1 2; do MUJOCO_GL=egl MUJOCO_EGL_DEVICE_ID=$g python -c "
+   from dmc_env import Renderer; import numpy as np, time; R = Renderer('walker-walk'); t = time.time(); a, z = R.rgbd(0); print($g, a.mean(), time.time() - t)" & sleep 3; nvidia-smi --query-compute-apps=pid,gpu_uuid --format=csv; wait; done
+                                                                           # 통과: 세 장치 모두 오류 없이 값이 나오고, EGL 번호 g의 렌더 프로세스가 같은 번호의 GPU에 뜸(평균값이 장치마다 조금 다르면 기록만).
+                                                                           # 번호가 어긋나면 scripts/train.sh와 rollout --gpus에서 EGL 번호를 따로 줘야 함 -> 개발 서버에 알릴 것
+
+1. 렌더링 (task당 30-40분, 세 task 합계 약 18 GB)
+   먼저 task마다 시점 하나로 시간 측정:
+     MUJOCO_GL=egl MUJOCO_EGL_DEVICE_ID=0 python make_data.py walker-walk render 0
+   그다음 시점별로 프로세스를 나눠 전부(학습 8 + dev 2):
+     for t in cartpole-swingup walker-walk hopper-stand; do i=0; for v in 0 2 4 6 8 16 18 20 22 24; do
+       MUJOCO_GL=egl MUJOCO_EGL_DEVICE_ID=$((i % 2)) nohup python make_data.py $t render $v > logs_render_${t}_$v.txt 2>&1 & i=$((i + 1)); done; wait; done
+   확인:
+     for t in cartpole-swingup walker-walk hopper-stand; do MUJOCO_GL=egl MUJOCO_EGL_DEVICE_ID=0 python make_data.py $t check; done    # 통과: "0 differ"
+     for t in cartpole-swingup walker-walk hopper-stand; do MUJOCO_GL=egl MUJOCO_EGL_DEVICE_ID=1 python make_data.py $t check; done    # 다른 GPU에서도 0 differ인지(아니면 GPU별 차이를 기록)
+     for t in cartpole-swingup walker-walk hopper-stand; do MUJOCO_GL=egl MUJOCO_EGL_DEVICE_ID=0 python make_data.py $t ref; done      # 이 서버의 기준 영상
+   기록: 시점당 시간, 보임 비율(로그의 "visible %"), check 결과
+
+2. Ours smoke (2-3시간)
+   2a. hopper 상한(정답 keypoint, 영상 없음): 정답 keypoint로 MLP가 서는지
+       export CUDA_VISIBLE_DEVICES=0 MUJOCO_GL=egl MUJOCO_EGL_DEVICE_ID=0
+       python policy.py hopper-stand 1 data --true && python policy.py hopper-stand 1 train --true && python policy.py hopper-stand 1 finetune --true
+       통과 기준: dev return이 demo(0-199번 353)의 80 % 이상. 못 미치면 멈추고 개발 서버에 알림(hopper keypoint나 입력 정의 문제)
+   2b. walker 짧은 전체 chain(별도 폴더, 반복 수를 줄임): 오류·메모리·속도 확인용
+       export DMC_OURS_RUNS=runs_smoke CUDA_VISIBLE_DEVICES=1 MUJOCO_GL=egl MUJOCO_EGL_DEVICE_ID=1
+       /usr/bin/time -v python kpd.py walker-walk 1 2000 2>&1 | tail -25      # 최대 RSS 기록, 실행 중 nvidia-smi로 VRAM 기록
+       python detect.py walker-walk 1 && python wm.py walker-walk 1 1000
+       python policy.py walker-walk 1 data && python policy.py walker-walk 1 train --cap 2 && python policy.py walker-walk 1 finetune --cap 1
+       python rollout.py walker-walk 1 final --ckpt policy_best.pt --views 0 1 --eval-seeds 15 --episodes 4 --workers 2
+       통과: 모든 단계 오류 없음, loss 유한, dev 200 decision 완료, final 파일 2개 생성. 값 자체는 보지 않음(짧게 돌렸으므로)
+       기록: KP-D 최대 RSS·VRAM, iteration당 시간(kpd.log, wm.log), dev rollout 한 번 시간
+   2c. hopper 전체 demo fusion: python detect.py를 hopper 본 실행에서 처음 돌 때 오류가 없는지(한 demo에서 keypoint 하나가 모든 시점에서 빠지면 중단됨)
+   smoke 폴더는 끝나면 지워도 됨(runs_smoke)
+
+3. Ours 본 학습 (chain = task x seed 9개, chain 하나 약 8-10시간 예상)
+   GPU당 chain 1개가 기본(2b의 VRAM이 45 GB 이하이고 속도 저하가 작으면 GPU 0, 1에 2개까지):
+     nohup bash scripts/train_all.sh "cartpole-swingup walker-walk hopper-stand" "1 2 3" "0 1 2" > logs_train_all.txt 2>&1 &
+   진행: python report.py (언제든), runs/<task>/s<seed>/train.out
+   종료 코드 = 실패한 chain 수. 실패한 chain은 train.out 확인 후 같은 명령으로 다시(끝난 단계는 건너뜀)
+   판단 기준: 각 chain의 2단계 dev return. demo return(cartpole 277, walker 330, hopper 261)보다 크게 낮으면 개발 서버에 알림
+   (이전 cartpole pilot: 데이터 문제로 194/284였고, 이번 noise demo로 고쳤는지가 첫 확인 대상)
+
+4. Ours final (본 학습 끝난 뒤, 약 5-9시간: best, last, stage1 세 checkpoint)
+   bash scripts/final.sh "cartpole-swingup walker-walk hopper-stand" "1 2 3" "0 1 2" 4
+   종료 코드 = 실패 수. python report.py 출력을 저장
+   Ours final은 rollout.py로 끝(베이스라인 runner로 다시 돌리지 않음; 두 runner는 환경, env seed, 렌더 경로가 같음).
+   결과 파일은 checkpoint md5 + 설정(run_tag)이 같을 때만 재사용. 다르면 멈추므로, 다시 학습했으면 옛 final_* 폴더를 옮긴 뒤 실행
+
+5. 베이스라인 (코드는 이 repo의 baselines/에 들어 있음; 방법마다 아래 순서)
+   5a. 그 방법의 smoke(아래 명령 + 공통 통과 조건). 통과 전 본 실행 금지
+   5b. 본 학습: 3 task x seed 1-3
+   5c. final: Ours와 같은 조건(23 시점 x 30 episode x 평가 seed 15-17). 베이스라인은 policy_last.pt만(12-18: 공식 고정 횟수, best 없음)
+   순서(예정): VILA -> ReViWo -> CLASS -> KYC
+   명령(12-18 추가; 코드 = baselines/, 설명 = DMC_SETUP_1218.txt [5] "구현")
+   5a. smoke (방법마다, GPU 하나, 약 10-20분; 먼저 사전학습을 짧게 돌린 뒤 smoke_bl). seed 999 = smoke 전용
+       export CUDA_VISIBLE_DEVICES=0 MUJOCO_GL=egl MUJOCO_EGL_DEVICE_ID=0 BL_CAP=12
+       python baselines/vila_1218.py lapo walker-walk 999 30 && SMOKE_BS=64 python baselines/vila_1218.py bc walker-walk 999 30
+       python baselines/reviwo_1218.py tokenizer walker-walk 999 30
+       python baselines/class_1218.py pretrain walker-walk 999 30
+       for m in vila reviwo class; do python baselines/train_bl_1218.py $m walker-walk 999 --max-steps 12; done     # 12-18: 고정 횟수 policy 학습 smoke
+       KYC_VARIANT=early python baselines/train_bl_1218.py kyc walker-walk 999 --max-steps 12                       # -> 각 policy_last.pt
+       unset BL_CAP
+       SMOKE_BS=8 python baselines/smoke_bl_1218.py vila walker-walk '{"seed": 999}' 30 2
+       python baselines/smoke_bl_1218.py reviwo walker-walk '{"seed": 999}' 30 2
+       python baselines/smoke_bl_1218.py class walker-walk '{"seed": 999}' 30 2
+       python baselines/smoke_bl_1218.py kyc walker-walk '{"variant": "early"}' 30 2 && python baselines/smoke_bl_1218.py kyc walker-walk '{"variant": "late"}' 30 2
+       python baselines/kyc_1218.py walker-walk                                # Plücker 검증
+       공유 증강(12-18 최종) 검증, task마다(hopper는 개발 서버에 영상이 없어 여기서 처음 돈다):
+       for t in cartpole-swingup walker-walk hopper-stand; do CUBLAS_WORKSPACE_CONFIG=:4096:8 python baselines/shared_aug_dmc_1218.py $t; done   # 모두 SELFTEST PASS
+       CUBLAS_WORKSPACE_CONFIG=:4096:8 python baselines/smoke_sa_dmc_1218.py walker-walk                                                       # SMOKE_SA PASS
+       통과: [1]-[5] 모두 오류 없음, "frozen with gradient 0/..", reload 차이 0, history 차이 1e-3 이하, dev rollout exit 0.
+             사전학습 세 개는 monitoring 값이 내려가면 됨(숫자는 step 수, GPU에 따라 다름). 참고: 개발 서버의 현재 코드(공식 고정 횟수 + 공유 증강,
+             BL_CAP 12) 값 = LAPO 4.44 -> 4.31(40 step), latent BC 0.0018 -> 0.0007(40 step, batch 32), ReViWo eval 5.64(12 step), CLASS(q 0.01) 5.06 -> 5.04(30 step, 양성 있는 anchor 0.62-0.66; demo 1000개면 더 높음).
+             schedule 확인: 각 log의 lr이 warm-up 뒤 마지막 step에서 0 가까이(VILA linear, CLASS / policy cosine) 또는 3e-4 근처(ReViWo, 100 step마다 감소)
+       기록: 방법별 ms/step(smoke [3]; batch를 BATCH 256으로 한 번 더 재기: SMOKE_BS=256), 최대 RSS, VRAM. 특히 VILA batch 256의 ms/step,
+             그리고 VILA LAPO ms/step(본 학습 1,193,800 step; 개발 서버 공유 GPU 230 ms/step = 76시간 -> 전용 GPU 값을 개발 서버에 알림)
+             -> 개발 서버에 보내 BL_HIST_GRAD / BL_AMP 사용 여부를 정한 뒤 본 학습
+       smoke가 끝나면 반드시 unset BL_CAP (BL_CAP이 남아 있으면 본 학습 명령은 assert로 멈춤)
+       개발 서버가 정해서 알려 줄 것(정해지기 전 그 방법 본 학습 금지): KYC_VARIANT(early | late), BL_HIST_GRAD / BL_AMP(VILA 속도 측정 뒤)
+   5b. 본 학습: 방법 x task x seed 하나가 chain 하나(36개). RAM: chain마다 약 41 GB(1000 demo x 10 시점) + 시점을 읽는 동안 4-8 GB,
+       서버 RAM / 50으로 동시 chain 수를 정함. 첫 실제 chain의 최대 RSS를 재서 알림(smoke는 BL_CAP 12라 RAM을 재지 못함)
+       계산량(개발 서버 공유 GPU 값, (task, seed) 하나): VILA 약 115 h(LAPO 1,193,800 step 76 h + BC 4 h + policy 35 h), ReViWo 22-30 h,
+       CLASS 약 3 h, KYC 약 3 h. VILA가 전체의 약 80 % -> VILA chain을 가장 먼저 띄움. Ours chain과 같은 GPU를 쓸 때는 VRAM(KP-D 약 33 GB) 확인
+       bash scripts/train_bl.sh <vila|reviwo|class|kyc> <task> <seed> <gpu>      (kyc는 KYC_VARIANT=early|late를 앞에; 개발 서버가 정해 알림)
+       진행: python baselines/report_bl_1218.py, runs/<task>/s<seed>/<method>/train.out 과 *.log
+   5c. final: bash scripts/final_bl.sh "vila reviwo class kyc" "cartpole-swingup walker-walk hopper-stand" "1 2 3" "0 1 2" 4
+       종료 코드 = 실패 수, report_bl_1218.py 출력 저장
+
+6. 개발 서버로 보낼 것
+   Ours: runs/<task>/s<seed>/final_*/*.npz, report.py 출력, 각 runs/<task>/s<seed>/*.log와 train.out
+   베이스라인: runs/<task>/s<seed>/<method>/final_last/*.npz, report_bl_1218.py 출력, <method>/*.log와 train.out, 5a smoke 기록(ms/step, RSS, VRAM)
+   0-2단계 기록(시간, RSS·VRAM, check 결과)
+
+디스크 확인: 단계마다 df -h . (100 GB 이하 유지). 영상은 data/ 한 벌만 두고 모든 방법이 같이 읽는다.

@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.part
+runs/
+logs/
+data/*/view_*.hdf5
+data/*/render_ref.npz

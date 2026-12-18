@@ -1,0 +1,214 @@
+DMC 실험 설정, 방법(Ours + 베이스라인 4개), 환경 세팅   (2026-12-18 작성)
+====================================================================================
+이 문서만 보고 외부 서버에서 DMC 실험을 준비하고 돌릴 수 있도록 썼다. 실제 작업 순서와 명령은 DMC_EXTERNAL_TODO_1218.txt에 있다.
+경로는 모두 이 repo(dmc_ours/) 기준이다.
+
+------------------------------------------------------------------------------------
+[1] 실험 설정 (모든 방법 공통, 바꾸지 말 것)
+------------------------------------------------------------------------------------
+ task          cartpole-swingup, walker-walk, hopper-stand (cheetah-run은 제외: 카메라가 몸을 따라가 keypoint에 속도가 안 보임. 데이터는 남겨 둠)
+ 한 episode    200 decision, decision 하나 = 명령 하나를 물리 step 2번 반복(config.ACTION_REPEAT). demo, dev, final 모두 200
+ 카메라        25 시점 = azimuth 30/60/90/120/150 x elevation -5/-15/-25/-35/-45 (config.VIEWS), 64 x 64 RGB-D, fovy 45
+               학습(seen) 8 = 0 2 6 8 18 20 22 24 / dev 2 = 4 16 / unseen 15 = 나머지
+               walker, hopper: 카메라가 몸통 질량중심을 바라보며 평행이동(look-at 기준 자세는 시점마다 고정). cartpole: rail 중심 고정
+ demo          task마다 1000개(id 0-999), expert = TD-MPC2 공식 checkpoint의 planner
+               action = 실제 실행한 명령(planner 평균 + N(0, 0.2), clip), action_label = planner 평균(policy가 따라 할 target)
+               walker, hopper의 demo 200-999는 무작위 명령을 5-15 decision 동안 2-3번 넣어 넘어졌다 일어서는 장면을 포함
+               200 decision return: cartpole 277, walker 330(0-199번 384), hopper 261(0-199번 353)
+               정답 state로 학습한 BC(같은 MLP): walker 369-376(expert 385), hopper 361 +- 18 -> demo 양은 충분
+ 데이터 사용   베이스라인 = 10 시점(학습 8 + dev 2) x demo 100 %
+               Ours = KP-D, world model, policy 학습은 8 시점 x demo 90 %(id 끝자리 5 = 검증용 10 %); dev 2 시점은 검출 오차 bank와 dev rollout에만
+               unseen 15 시점은 어떤 학습과 선택에도 쓰지 않음
+ test 입력     test 카메라의 RGB-D 영상 + 자기가 보낸 명령만. proprio(관절 상태 등)는 어떤 방법도 받지 않음
+               예외: KYC는 원본 구조대로 정답 카메라 pose(Plücker ray)를 받는다(사용자 결정 12-18). 논문 표에 "정답 pose 입력"으로 표기
+ policy        모든 방법이 같은 plain MLP(policy.py의 MLP, loss = MSE). 입력 = 최근 8 decision의 frame feature + 최근 7개 실행 명령
+               (config.HIST = 8; 처음에는 첫 frame을 반복하고 명령은 0). 방법마다 다른 것은 frame feature를 만드는 부분(encoder)뿐
+ 학습 정지     (12-18 사용자 결정) plateau 규칙은 Ours에만: 검증값이 좋아지지 않으면 학습률을 0.3배로 두 번 낮춘 뒤 멈춤(common.Plateau)
+               Ours policy 1단계 = 검증 loss(끝자리 5 demo), 2단계 = dev 시점 04, 16의 return -> policy_best.pt(dev 최고), policy_last.pt(끝난 시점)
+               베이스라인 = 각 방법의 공식 고정 횟수와 공식 학습률 schedule, 마지막 weight(ReViWo tokenizer만 공식 규칙대로 eval error 최저 weight).
+               dev 선택 없음 -> policy_last.pt 하나. 횟수는 [5] "공식 고정 횟수" 표. monitoring loss는 기록만 하고 아무것도 고르지 않음
+ 학습 seed     1, 2, 3 (seed가 모든 단계의 난수를 정함)
+ dev           시점 04, 16 x 100 episode, 평가 seed 4
+ final         seen 8 + unseen 15 시점 x 30 episode x 평가 seed 15, 16, 17. Ours = policy_best.pt(dev 시점으로 고름), policy_last.pt(2단계 끝),
+               policy_stage1.pt(dev rollout이 전혀 관여하지 않은 것 = robosuite의 Ours last와 같은 뜻; 12-18 추가) 셋 다,
+               베이스라인 = policy_last.pt만(공식 고정 횟수, 고르지 않음). 환경 초기 상태 = config.env_seed(평가 seed, episode)
+               -> 모든 방법이 같은 초기 상태에서 평가됨. 표 = 학습 seed 3개의 mean +- SD. Ours best 대 베이스라인 last는 checkpoint 선택 방식이
+               다르므로 논문에 명시. dev를 쓰지 않은 비교는 Ours stage1 대 베이스라인 last
+ 렌더링        학습 영상, dev, final 모두 한 장씩 렌더(Renderer.rgbd). Renderer.batch(여러 장을 한 이미지에)는 6배 빠르지만 tile 위치에 따라
+               pixel이 달라져(pixel의 약 0.05 %, 경계에서 색 최대 60/255, depth 최대 3.5 m) 쓰지 않는다(config.FAST_RENDER = False).
+               GPU 종류가 다르면 경계 pixel이 다르므로, 렌더링부터 final까지 모든 방법을 같은 서버에서 한다.
+
+------------------------------------------------------------------------------------
+[2] 서버와 환경
+------------------------------------------------------------------------------------
+ 서버          RTX Pro 6000(Blackwell, 96 GB) 3장 중 2.5장(한 장은 절반), 디스크 100 GB 이하
+ 환경          하나만 만든다(방법마다 따로 만들면 하나에 5-7 GB라 디스크가 모자람). Ours와 베이스라인 4개가 모두 이 환경을 쓴다.
+                 conda create -n dmc python=3.10 -y && conda activate dmc
+                 pip install --no-cache-dir torch==2.7.1 torchvision==0.22.1 --index-url https://download.pytorch.org/whl/cu128
+                 pip install --no-cache-dir -r requirements.txt
+               Blackwell(sm_120)은 torch 2.7 이상 + CUDA 12.8 빌드가 필요하다(개발은 torch 2.5 + H200). torch.load는 모두 weights_only=False로 명시해 둠.
+               mujoco 3.1.2, dm-control 1.0.16은 고정(같은 렌더링 코드)
+ 렌더링        MUJOCO_GL=egl. MUJOCO_EGL_DEVICE_ID는 EGL 장치 번호로, CUDA 번호와 다를 수 있다. scripts/train.sh와 rollout --gpus는 둘을 같은
+               숫자로 둔다 -> 처음에 장치별로 확인(TODO 0단계). 개발 서버에서는 한 GPU의 EGL 번호가 어긋나 아무 출력 없이 죽은 적이 있다.
+ 캐시          torch.compile 캐시는 runs/.cache/ 아래(/tmp가 noexec면 /tmp에서는 실패)
+ driver        torch 2.7 CUDA 12.8 빌드 -> NVIDIA driver 570 이상
+ 환경 변수     DMC_OURS_DATA(데이터 위치, 기본 data/), DMC_OURS_RUNS(결과 위치, 기본 runs/; compile 캐시는 항상 repo의 runs/.cache), PY(scripts의 python),
+               OMP_NUM_THREADS(scripts 기본 2), 베이스라인: KYC_VARIANT, SHARED_AUG(1 = 기본), BL_HIST_GRAD, BL_AMP, BL_DATA_GPU, smoke 전용 BL_CAP / SMOKE_BS
+ 디스크 예산   환경 약 6 GB, 렌더링 영상 약 18 GB(cartpole 2, walker 8, hopper 7-8; 한 벌만 두고 모든 방법이 같이 읽음),
+               Ours 결과 약 7 GB(9 chain, detect.npz·policy_data.npz 포함), 베이스라인 checkpoint 약 13 GB(VILA run당 1.4 GB x 9가 대부분),
+               compile 캐시 약 1 GB, .part·optimizer 포함 -> 약 45-50 GB
+ 메모리        KP-D는 학습 8 시점 x 900 demo 영상(약 30 GB)을 GPU에 통째로 올린다(시점별로 채워서 host는 한 시점분 약 4-8 GB만 씀).
+               Pro 6000 96 GB에 chain 1개는 여유, 2개까지 가능. 실제 RSS·VRAM은 smoke에서 재고 GPU당 chain 수를 정한다.
+               베이스라인(4개 모두)은 10 시점 x 1000 demo 영상을 host RAM에 올린다(Frames: rgb uint8 + depth float16, task당 약 41 GB,
+               프로세스마다 따로) -> 서버 RAM으로 동시에 돌릴 수 있는 베이스라인 학습 수가 정해짐. BL_DATA_GPU=1이면 GPU에 올림(VRAM 41 GB)
+
+------------------------------------------------------------------------------------
+[3] 데이터
+------------------------------------------------------------------------------------
+ git에 있는 것   data/<task>/demos.hdf5 (cartpole 16 MB, walker 68 MB, hopper 54 MB, cheetah 73 MB)
+                 ids (N), state (N, 201, S), action (N, 200, A) 실행 명령, action_label (N, 200, A) target, reward (N, 200),
+                 X (N, 201, K, 3) world keypoint(m), look (N, 201, 3) 카메라가 바라보는 점. A = 1 / 6 / 4, K = 2 / 12 / 10 (cartpole / walker / hopper)
+ 만드는 것       data/<task>/view_XX.hdf5 (10 시점): rgb (N, 201, 64, 64, 3) uint8, depth (N, 201, 64, 64) float16 m, kp (N, 201, K, 3) = u, v, z,
+                 vis (N, 201, K) 1 보임 / 0 화면 밖 / 2 로봇에 가림 / 3 다른 것에 가림. attrs에 demos_md5(재개 확인용)
+                 python make_data.py <task> render [시점...]   끝난 시점은 demos_md5·shape가 맞을 때만 건너뜀, 중단된 시점(.part)은 처음부터
+                 python make_data.py <task> check             5 demo x 5 step x 10 시점을 다시 렌더해 bit 단위 비교(0 differ여야 함)
+                 python make_data.py <task> ref               이 서버의 기준 영상(render_ref.npz, 25 시점 x 4 frame) 저장
+                 python make_data.py <task> pathcmp           진단용: rgbd 대 batch 차이(FAST_RENDER를 쓰지 않으므로 결과에는 영향 없음)
+ 시간            한 장 약 6 ms -> 시점 하나(1000 x 201 frame) 약 20-25분(한 프로세스). 시점별로 프로세스를 나누면 task당 30-40분
+
+------------------------------------------------------------------------------------
+[4] Ours (구현 완료, 이 repo)
+------------------------------------------------------------------------------------
+ 흐름   RGB-D 영상 -> KP-D(keypoint 검출) -> keypoint(카메라 축) -> GDMC(GRU world model: 직전 명령으로 예측, 검출값으로 보정, 카메라 방향 추정)
+        -> 걸러진 keypoint + 카메라 방향 -> feature(root 기준 keypoint, root 변화, keypoint 변화, 시작 이후 root 이동; 세계 축으로 회전) -> 공통 MLP
+ 단계   scripts/train.sh <task> <seed> <gpu> 가 아래를 차례로 실행(끝난 단계는 건너뜀, 로그 runs/<task>/s<seed>/train.out)
+          kpd.py      KP-D(RGB-D U-Net): pixel 위치, depth, 보임 여부. val plateau, 상한 150k iteration
+          detect.py   학습 8 시점 검출을 median으로 합친 기준 궤적 + dev 2 시점의 검출 오차 bank
+          wm.py       GDMC(torch.compile, 8 step 구간). val plateau, 상한 150k. 개발 서버 pilot에서 약 6시간
+          policy.py data / train / finetune   demo의 저장 영상을 배포 때와 같은 경로(KP-D -> wm.Filter)로 통과시킨 feature로 MLP 학습
+                      1단계 val loss plateau -> 2단계 dev return plateau(10 epoch = 10,000 iteration마다 dev rollout, Plateau(rel 0, pat 3);
+                      2단계 시작 때 학습률은 1e-3에서 다시 시작) -> policy_best.pt, policy_last.pt
+          rollout.py  dev / final (평가 seed, 시점, episode 수 지정 가능), --true = 정답 keypoint(상한 확인용, 영상 없음)
+ hyperparameter(코드 상수; 바꾸지 말 것)
+             KP-D   batch 192, Adam 3e-4, warm-up 300, Plateau(상대 1 %, 5 check, 학습률 x0.3 두 번, 최소 10k), 상한 150k iteration
+             WM     batch 32 demo, AdamW 3e-4 wd 0.01, grad clip 1, warm-up 300, 같은 Plateau, 상한 150k
+             policy MLP hidden 512, batch 256, AdamW 1e-3 wd 1e-4, warm-up 500, check 1000 iteration마다; 1단계 같은 Plateau(val loss),
+                    2단계 Plateau(rel 0, pat 3, 높을수록 좋음) on dev return (위)
+ 확인된 것   8-frame 입력: 학습 window와 배포 buffer가 정확히 같음. 정답 keypoint로 walker 2단계 351.8. 이전 cartpole pilot(데이터 200개, HIST 이전)에서
+             chain 끝까지 동작. rollout 렌더 = 저장 학습 영상과 bit 동일(81/81 frame). KP-D 시점별 적재 = 이전 방식과 값 동일
+ 미확인      새 데이터(1000 noise demo) + HIST 8 + 실제 KP-D로 끝까지 / hopper의 정답 keypoint 상한 / torch 2.7·Blackwell / 1000 demo에서 RSS·VRAM
+
+------------------------------------------------------------------------------------
+[5] 베이스라인 (DMC 포팅은 개발 서버에서 구현해 git으로 보냄; 아래는 확정 설계, Codex와 3회씩 토론 후 결정 12-18)
+------------------------------------------------------------------------------------
+ 공통 구조   방법별 adapter: encode(RGB in [0, 1], depth = common.prep_depth(Ours와 같은 depth 입력), view id(KYC만 씀)) -> 64-d frame feature.
+             공통 코드(bl_common Net / BLPolicy)가 history(8 frame + 7 명령)와 MLP를 맡는다. 평가는 baselines/rollout_bl_1218.py, Ours는 rollout.py:
+             두 runner는 같은 환경, env seed, 시점, 한 장씩 렌더 경로를 쓴다(Ours를 공통 runner로 옮기지는 않음).
+             공통 MLP 학습에서 encoder를 같이 학습할 때는 param group별 기본 학습률을 유지한다.
+             결과 파일 재개: npz에 run_tag(쓰인 모든 checkpoint의 md5 + 평가 설정)를 저장, 같은 tag일 때만 건너뛰고 다르면 멈춘다(12-18 구현).
+ 원 방법과 다른 점(논문에 명시)  head = 공통 MLP(원본의 ACT, Diffusion Policy, Unet1D, action chunk 대신), proprio 없음, 64 px RGB-D, 데이터 10 시점
+   (12-18 정리) 모든 베이스라인 공통: 입력 RGB-D(원본 RGB; depth 채널 추가), 64 px, 같은 데이터(10 시점 x demo 1000개 전부), 공유 증강, proprio 없음,
+     policy 입력 = 최근 8 frame + 7 실행 명령(원본은 frame 1장 또는 짧은 obs horizon), head = 공통 MLP, 횟수 = 공식 epoch 수를 이 데이터 크기로 환산.
+   방법별: VILA  DMC 공개 config 없음 -> robosuite 설정 그대로(demo는 전부 1000); policy에서 Actor encoder를 1e-5로 fine-tune
+           ReViWo  원본의 world model + 강화학습(rl_main.py) 대신 tokenizer의 z_l 위에 공통 MLP; img 64 / patch 8 / 4 채널 / embed_dim 128은 우리 해석
+           KYC  정답 camera pose 입력(원본 구조, 특권 정보); 64 px라 feature map이 작음; early / late 변형 미정
+           CLASS  전체 pair DTW 대신 무작위 1M 쌍 CDF + batch 안 DTW; q / epoch / wd = robosuite와 같은 데이터 계열 규칙으로 stack_three config(demo 1000개 계열); 원본 DP head 대신 공통 MLP
+
+ 공유 증강(12-18 최종; 사용자: 같은 데모 + 모든 방법 같은 증강, encoder가 받는 증강 입력을 공유)
+   = Ours KP-D 학습 증강 그대로(kpd.py orbit + shift_erase 복사): orbit 카메라 기준 임의 축 U(0, 20도), pivot = keypoint 0 깊이, 배경(far clip)은 회전만;
+     shift +-6 px(확률 0.2로 +-26); 가림 박스 확률 0.2, 보이는 KP-D label 주변 15x15, median 색, 가장 가까운 면보다 3 cm 앞. label은 박스 위치에만 씀.
+   파일 baselines/shared_aug_dmc_1218.py (selftest: kpd와 bit 단위로 같음, deterministic 모드), baselines/smoke_sa_dmc_1218.py (연결 검증).
+   어디에: 모든 학습 단계의 모든 encoder 입력 = policy 학습 (window 8 frame이 가상 카메라 하나를 공유, 기준 = 현재 frame), VILA LAPO / BC
+     (obs, future 쌍마다 하나), ReViWo tokenizer (camera slot마다 하나, batch의 frame이 공유: ReViWo loss가 slot = 같은 카메라를 가정), CLASS 사전학습
+     (이미지마다 하나). 방법 고유 증강(KYC crop, CLASS crop + noise, VILA Augmenter)은 그 뒤에 그대로. monitoring / dev / final은 원본 영상.
+   KYC: 증강 영상의 Plücker = 가상 카메라(virtual_c2w + principal point 이동)의 map (true pose 입력이므로). 검증 median 0.40 / p99 0.64 px.
+   Frames가 KP-D label(kp, vis, inn)도 들고 있음(박스 위치용; RAM 약간 증가). 모든 checkpoint(lapo, bc, tokenizer, pretrain, policy)에 shared_aug 플래그. SHARED_AUG=0 = ablation 전용.
+   20도 근거: robosuite 측정(vila-code/ORBIT20_RATIONALE_1218.txt); DMC orbit(배경 처리 다름)은 따로 재지 않음.
+
+ 구현(12-18, 네 방법 모두 walker-walk에서 smoke 통과; 파일 = baselines/. 공식 고정 횟수 코드(12-18 20시 이후)는 개발 서버 scratch 출력으로 다시
+        smoke 통과 - runs/walker-walk/s999에 있는 것은 그 전 코드의 smoke)
+   bl_common_1218.py    데이터(Frames: 10 시점 x 모든 demo를 host RAM에 올림 -> 1000 demo면 약 41 GB, BL_DATA_GPU=1이면 GPU에), 공통 MLP 학습
+                        (한 단계, 공식 고정 횟수 POLICY_STEPS, warm-up 500 + cosine -> policy_last.pt; 12-18 변경, 아래 표),
+                        배포용 BLPolicy(history를 학습 window와 똑같이 쌓음)
+   train_bl_1218.py     policy 학습 명령(<method> <task> <seed>).   scripts/train_bl.sh = 방법 하나 x task x seed의 전체 chain(끝난 단계는 건너뜀)
+   rollout_bl_1218.py   dev / final rollout(rollout.py와 같은 환경, seed, 시점, 파일·lock 규칙).  scripts/final_bl.sh, report_bl_1218.py
+   smoke_bl_1218.py     smoke 통과 조건 확인(아래)
+   속도 선택지(쓰면 보고)  BL_HIST_GRAD=current: history 7 frame은 gradient 없이 encode / BL_AMP=1: encoder bf16 autocast(ReViWo tokenizer는 항상 fp32)
+   seed 999 = smoke 전용(runs/<task>/s999, report에서 제외)
+
+ VILA   "Learning to Act Robustly with View-Invariant Latent Actions"(arXiv 2601.02994). 개발 서버의 robosuite RGB-D 구현을 옮김.
+        stage 1 = LAPO latent action(차원 128, 미래 offset 1-10 decision 무작위, 10 시점 중 instance당 8 시점, 64 px, depth 사용)
+                  + latent BC Actor(한 frame -> latent action, offset 10 고정). DMC는 공개 config가 없으므로 trajectory 1000개 전부
+                  (robosuite는 공개 config의 200개 -> 차이 명시)
+        stage 2 = Actor의 encoder를 학습률 1e-5로 fine-tune + 공통 MLP. history 8 frame을 매 step 다시 encode해 gradient가 encoder까지 감
+        smoke: LAPO 8 시점의 demo·time 일치, offset별 명령 slice, latent BC offset 10, encoder group 1e-5의 gradient·update·재로딩
+        구현 baselines/vila_1218.py(모델·loss = third_party/vila, 원본 복사, Apache-2.0). LAPO·latent BC 모두 원본 그대로 고정 100 epoch, warm-up 5 epoch
+        + linear decay to 0, 마지막 weight(12-18 변경, 아래 표). Actor encoder(scale 32)가 무거움: 개발 서버(공유 GPU)에서 batch 8에 171 ms/step
+        -> batch 256 x 8 frame 재-encode는 전용 GPU에서도 step당 1-2초로 예상. 외부 서버 smoke에서 ms/step을 재고 너무 느리면 BL_HIST_GRAD=current를
+        쓸지 개발 서버와 정함(쓰면 논문에 명시)
+
+ ReViWo 개발 서버의 RGB-D 사본(img 64, patch 8, 입력 4 채널)을 옮김.
+        tokenizer = 배치마다 8 시점 x 8 frame, 공식 100k step(아래 표), 공식 eval(고정 batch 100개, 2000 step마다) 최저 weight를 씀
+        policy = frozen quantized z_l(64 x 128) -> frame별 trainable 64-d projection -> 공통 MLP. z_l 캐시가 필요하면 code ID(uint16)로 저장
+        smoke: 같은 frame에서 train/eval z_l 일치, tokenizer eval·frozen, projection에만 gradient
+        구현 baselines/reviwo_1218.py(모델 = third_party/reviwo, get_loss는 원본 그대로 복사; 원본 repo에 license 파일 없음 -> 공개 전 확인 필요).
+        config.yaml defaults + img 64, patch 8, 4 채널, codebook embed_dim 128(latent codebook 512 code, robosuite와 같음), Adam 3e-4 -> 3e-5 지수 감소(100 step마다 갱신, 공식),
+        warm-up 없음, 100k step(12-18 변경, 아래 표). 입력 규약: RGB x/127.5 - 1, depth는 그대로(DMC는 common.prep_depth). smoke 결과: train/adapter 입력 차이
+        rgb 0, depth 2e-7, z_l 차이 1e-7, code 100 % 일치. get_loss의 Python loop 때문에 공유 GPU에서 약 1 s/step(robosuite도 같았음); 전용 GPU에서 재기.
+        z_l code 캐시는 구현 안 함(policy 학습 속도가 문제일 때만)
+
+ KYC    "Do You Know Where Your Camera Is? View-Invariant Policy Learning with Camera Conditioning"(Jiang et al., ICRA 2026), 코드 CamPoseOpensource.
+        encoder = BackboneLateConcat: ResNet18(ImageNet) RGB-D stem(RGB 가중치 복사, depth 가중치 0 초기화) + Plücker ray 6 채널 별도 encoder, 뒤에서 이어 붙임
+        카메라 pose = 정답(학습·test 모두, 원본 구조). ray는 look-at 기준 좌표, intrinsics = fovy 45(config.F_PX), pixel 중심 0-63·C0 31.5
+        (원본 grid의 +0.5 규약을 그대로 옮기지 말 것; 투영으로 중심·모서리 ray 검증). 원본의 256 grid, 8 x 8 token 가정은 64 px에 맞게 수정
+        smoke: 64 px에서 두 branch feature map 크기, ray 역투영 검증
+        구현 baselines/kyc_1218.py: Plücker map = plucker_dmc(view)(moment o x d, 방향 d; 검증: 보이는 keypoint 45-47k개의 ray까지 거리 0.0000 cm,
+        중심 ray와 광축 1.5e-2도). encoder는 두 가지(KYC_VARIANT로 고름, 기본값 없음 -> 정하기 전에는 실행 안 됨):
+          late  = 위 설명(원본 ACT 주 실험의 late_imagenet: ImageNet ResNet18 FrozenBN RGB-D + Plücker CNN, 뒤에서 concat)
+          early = robosuite 포팅과 같은 DP 변형(10 채널 early concat, ResNet18 처음부터, GroupNorm, spatial softmax 32)
+        어느 쪽을 쓸지는 개발 서버에서 정해 알림(두 벤치마크를 같은 변형으로 맞출 예정). ImageNet 가중치(KYC late, CLASS 사전학습·policy)는 torchvision이 처음 실행 때 내려받음(인터넷 필요; 인터넷이 없으면 TORCH_HOME에 resnet18 가중치를 미리 둠)
+
+ CLASS  "CLASS: Contrastive Learning via Action Sequence Supervision for Robot Manipulation"(Lee et al., CoRL 2025).
+        encoder = ResNet18 + spatial softmax(4 채널, 64 px feature map 기준), 모든 시점이 encoder 하나를 공유
+        사전학습 = DTW로 잰 16-decision 실행 명령 window의 유사도로 가중한 soft InfoNCE. 원본처럼 데이터 전체 pair DTW를 미리 계산하면
+                   200k window -> 약 200억 쌍(불가) -> batch 안에서만 DTW, 전역 기준(quantile 0.01, stack_three config)은 train pair 표본의 CDF로 추정.
+                   명령 정규화는 학습 데이터로 맞춤, demo 끝은 반복 padding. 원본의 robosuite rollout은 뺌
+        policy = 공통 MLP로 BC fine-tune
+        smoke: 작은 dense 기준과 거리·가중치·loss 대조, 양성이 있는 anchor 비율, batch당 DTW 시간
+        구현 baselines/class_1218.py: ImageNet ResNet18 + GroupNorm + 4 채널 conv1(depth 가중치 0) + spatial softmax 512 -> 1024, 학습 때 random crop 56 +
+        noise 5/255. 사전학습 = batch 160, temperature 0.05, horizon 16, DTW 기준 = 무작위 1M 쌍의 CDF에서 q 0.01, LARS lr 0.4 / wd 0, 공식 10 epoch
+        (stack_three config: robosuite와 같은 계열 규칙, demo 1000개 = MimicGen 계열; 12-18 사용자) = ceil(표본 수 x 10 / 160) step, warm-up min(500, 5 epoch) + cosine, 마지막 weight -> pretrain.pt(12-18 변경, 아래 표).
+        policy 단계에서 encoder는 lr 1e-5로 fine-tune
+
+ 공식 고정 횟수(12-18 사용자: "전체 다 공식 고정 횟수로". robosuite 베이스라인과 같은 규칙. schedule 함수 4개는 공식 코드와 값 일치 확인: 차이 0-2e-16)
+   단계                    횟수(walker 1000 demo x 200 decision 기준)          학습률 schedule(공식)                         남기는 weight
+   VILA LAPO               100 epoch x ceil(191,000 / 16) = 1,193,800 step      warm-up 5 epoch + linear decay to 0             마지막
+   VILA latent BC          100 epoch x floor(191,000 / 256) = 74,600 step       warm-up 5 epoch + linear decay to 0             마지막
+   ReViWo tokenizer        100,000 step (= lr_num_step, robosuite와 같음)        3e-4 -> 3e-5 지수 감소, 100 step마다 갱신        eval error 최저(step 1, 2000마다)
+   CLASS 사전학습          10 epoch = ceil(200,000 x 10 / 160) = 12,500 step    warm-up 500 + cosine                            마지막
+   policy(VILA/CLASS/KYC)  50,000 step (= robomimic finetune 50 epoch x 1000)   warm-up 500 + cosine(robomimic), 그룹별 lr      마지막 = policy_last.pt
+   policy(ReViWo)          100,000 step (= robomimic frozen 100 epoch x 1000)  위와 같음                                       마지막 = policy_last.pt
+   epoch 정의: VILA = (demo, t) moment 한 바퀴(t = 0 .. T - 10; LAPO DataLoader는 drop_last 없음 -> 올림, BC는 drop_last -> 내림).
+   policy batch / lr은 policy.py 그대로(256, 1e-3, encoder 그룹은 방법별 lr) - robosuite의 robomimic batch / lr과 다름(공통 MLP 설정 유지).
+   계산량 주의: VILA LAPO가 가장 김. 개발 서버(공유 GPU, rollout과 같이 씀)에서 230 ms/step(공유 증강 포함) -> 1.19M step = 약 76시간.
+   전용 GPU에서는 더 빠를 것으로 보지만 외부 서버 smoke에서 ms/step을 먼저 재서 개발 서버에 알릴 것(9 run = 3 task x 3 seed).
+
+ 모든 방법의 smoke 통과 조건(본 실행 전)
+        데이터 정렬(관측 201 <-> 명령·target 200), loss 유한, 의도한 곳에만 gradient(frozen은 0), checkpoint 재로딩 후 action 동일,
+        고정 초기 상태에서 dev 200 decision 완료 + 위 방법별 항목
+
+------------------------------------------------------------------------------------
+[6] 결과 정리
+------------------------------------------------------------------------------------
+ python report.py   진행 상황과 최종 표(학습 seed별 평균 -> seed 3개 mean +- SD)
+ 개발 서버로 가져갈 것: Ours runs/<task>/s<seed>/final_*/*.npz(파일당 수십 KB), report.py 출력, 각 단계 로그(*.log, train.out)
+                       베이스라인 runs/<task>/s<seed>/<method>/final_last/*.npz, report_bl_1218.py 출력, <method>/*.log, <method>/train.out
+
+------------------------------------------------------------------------------------
+[7] 함정
+------------------------------------------------------------------------------------
+ - /tmp가 noexec인 서버: 스크립트는 bash로 실행, compile 캐시는 runs/.cache
+ - h5py에 index 목록으로 읽으면 100배 느림: 전부 읽고 고른다(common.load_view)
+ - 큰 배열에 fancy index 후 slice 하지 말 것(ReViWo loader에서 배치마다 88 GB 복사가 난 적 있음): X[a[:, None], b[None, :]]
+ - 로그 줄에서 `$(date)` 뒤의 `$?`는 항상 0: 종료 코드는 먼저 변수에 받는다
+ - 같은 GPU에 작은 kernel 작업을 여러 개 올리면 서로 크게 느려진다: GPU당 chain 1개가 기본, 늘릴 때는 측정 후

@@ -1,0 +1,14 @@
+# python 3.10, one environment for every method (Ours and the four baselines).
+# RTX Pro 6000 (Blackwell, sm_120) needs torch >= 2.7 built for CUDA 12.8; install it first:
+#   pip install --no-cache-dir torch==2.7.1 torchvision==0.22.1 --index-url https://download.pytorch.org/whl/cu128
+#   pip install --no-cache-dir -r requirements.txt
+# (the code was developed with torch 2.5.0 + python 3.9 on H200; mujoco and dm-control stay at these versions so the images are rendered by the same code)
+numpy==1.26.4
+h5py==3.14.0
+mujoco==3.1.2
+dm-control==1.0.16
+PyOpenGL==3.1.10
+# baselines (2026-12-18): ReViWo needs einops + scikit-learn (k-means codebook init) + PyYAML (its config.yaml)
+einops==0.8.1
+scikit-learn==1.5.2
+PyYAML==6.0.2
